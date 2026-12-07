@@ -1,0 +1,52 @@
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+}
+async function redis(command, ...args) {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) throw new Error('The shared database is not connected yet.');
+  const response = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify([command, ...args]) });
+  const data = await response.json();
+  if (!response.ok || data.error) throw new Error(data.error || 'Database request failed.');
+  return data.result;
+}
+function page(title, body) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="index,follow"><title>${esc(title)} · Forge</title><style>
+  *{box-sizing:border-box}body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.6 system-ui,-apple-system,sans-serif}main{max-width:1000px;margin:38px auto;padding:0 22px}a{color:#58a6ff}h1{font-size:28px;letter-spacing:-.5px}.muted{color:#8b949e}.badge{border:1px solid #30363d;border-radius:20px;padding:3px 9px;color:#8b949e;font-size:12px}section{border:1px solid #30363d;border-radius:9px;padding:18px;margin:18px 0;background:#161b22}li{margin:6px 0}pre{overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:18px}code{color:#c9d1d9}.small{font-size:12px;color:#8b949e}</style></head><body><main>${body}</main></body></html>`;
+}
+
+export default async function handler(req, res) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const url = new URL(req.url, 'https://forge.invalid');
+    const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    const id = segments[1];
+    if (!id) { res.statusCode = 404; return res.end(page('Not found', '<h1>Repository not found</h1>')); }
+    const [repoText, fileText] = await Promise.all([redis('GET', `forge:v1:${id}`), redis('GET', `forge:v1:files:${id}`)]);
+    if (!repoText) { res.statusCode = 404; return res.end(page('Not found', '<h1>Repository not found</h1>')); }
+    const repo = JSON.parse(repoText);
+    const files = fileText ? JSON.parse(fileText) : [];
+    const title = esc(repo.name);
+    const description = esc(repo.description || 'Public source repository.');
+    const base = `/r/${encodeURIComponent(id)}`;
+
+    if (segments[2] === 'file' && segments.length >= 4) {
+      const path = segments.slice(3).join('/');
+      const file = files.find((entry) => entry.path === path);
+      if (!file) { res.statusCode = 404; return res.end(page('File not found', `<a href="${base}">← ${title}</a><h1>File not found</h1>`)); }
+      const apiPath = path.split('/').map(encodeURIComponent).join('%2F');
+      const body = `<p><a href="${base}">← ${title}</a> <span class="badge">Public file</span></p><h1>${esc(path)}</h1><p class="muted">${description}</p><pre>${esc(file.content)}</pre><p class="small"><a href="/api/repos/${encodeURIComponent(id)}/file/${apiPath}">Machine-readable JSON file</a></p>`;
+      return res.end(page(`${path} · ${repo.name}`, body));
+    }
+
+    const links = files.map((file) => `<li><a href="${base}/file/${file.path.split('/').map(encodeURIComponent).join('/')}">${esc(file.path)}</a></li>`).join('');
+    const readme = files.find((file) => ['readme.md', 'readme.markdown'].includes(file.path.toLowerCase()));
+    const body = `<p><span class="badge">Public repository</span> · Forge</p><h1>${title}</h1><p class="muted">${description}</p><section><h2>Files</h2><ul>${links || '<li>No files yet.</li>'}</ul></section><section><h2>README.md</h2><pre>${esc(readme?.content || 'No README yet.')}</pre></section><p class="small"><a href="/api/repos/${encodeURIComponent(id)}">Repository metadata and file list (JSON API)</a> · Public files can be read without signing in.</p><p><a href="/#repo/${encodeURIComponent(id)}">Open interactive Forge</a></p>`;
+    return res.end(page(repo.name, body));
+  } catch (error) {
+    console.error('Public repository page error:', error);
+    res.statusCode = 503;
+    return res.end(page('Shared database unavailable', `<h1>Shared database unavailable</h1><p>${esc(error.message)}</p>`));
+  }
+}
