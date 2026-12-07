@@ -1,0 +1,183 @@
+import { createHash, randomBytes, timingSafeEqual, randomUUID } from 'node:crypto';
+
+const PREFIX = 'forge:v1:';
+const MAX_FILE = 2 * 1024 * 1024;
+const MAX_TOTAL = 3 * 1024 * 1024; // keep Vercel's serverless request payload below its body-size ceiling
+
+function reply(res, status, value) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(value));
+}
+
+async function redis(command, ...args) {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) {
+    const error = new Error('Shared database is not connected. Add an Upstash Redis database to this Vercel project, then redeploy.');
+    error.status = 503;
+    throw error;
+  }
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify([command, ...args]),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) throw new Error(data.error || `Database request failed (${response.status}).`);
+  return data.result;
+}
+
+function key(repoId, suffix = '') { return `${PREFIX}${suffix ? `${suffix}:` : ''}${repoId}`; }
+function digest(value) { return createHash('sha256').update(value).digest('hex'); }
+function sameHash(a, b) {
+  const x = Buffer.from(a || '', 'hex');
+  const y = Buffer.from(b || '', 'hex');
+  return x.length === y.length && x.length > 0 && timingSafeEqual(x, y);
+}
+function validPath(value) {
+  const path = String(value || '').replaceAll('\\', '/');
+  if (!path || path.length > 240 || path.startsWith('/') || path.endsWith('/') || /[\x00-\x1f]/.test(path)) return null;
+  const parts = path.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..')) return null;
+  return path;
+}
+function body(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body;
+  if (Buffer.isBuffer(req.body)) return JSON.parse(req.body.toString('utf8'));
+  if (typeof req.body === 'string') return JSON.parse(req.body || '{}');
+  return {};
+}
+async function getRepo(id) {
+  const [repoText, filesText] = await Promise.all([redis('GET', key(id)), redis('GET', key(id, 'files'))]);
+  if (!repoText) return null;
+  return { repo: JSON.parse(repoText), files: filesText ? JSON.parse(filesText) : [] };
+}
+async function saveFiles(id, files) { await redis('SET', key(id, 'files'), JSON.stringify(files)); }
+function ownerOk(req, repo) { return sameHash(repo.owner_hash, digest(String(req.headers['x-repo-key'] || ''))); }
+function publicRepo(repo, files) { return { id: repo.id, name: repo.name, description: repo.description, created_at: repo.created_at, file_count: files.length }; }
+
+export default async function handler(req, res) {
+  try {
+    const url = new URL(req.url, 'https://forge.invalid');
+    const parts = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
+    if (parts[0] !== 'api' || parts[1] !== 'repos') return reply(res, 404, { error: 'Unknown API route.' });
+    const method = req.method || 'GET';
+
+    if (parts.length === 2 && method === 'GET') {
+      const ids = await redis('SMEMBERS', `${PREFIX}repos`) || [];
+      const repos = (await Promise.all(ids.map((id) => getRepo(id))))
+        .filter(Boolean)
+        .map(({ repo, files }) => publicRepo(repo, files))
+        .filter((repo) => `${repo.name} ${repo.description}`.toLowerCase().includes((url.searchParams.get('q') || '').toLowerCase()))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+      return reply(res, 200, { repos });
+    }
+
+    if (parts.length === 2 && method === 'POST') {
+      const data = body(req);
+      const name = String(data.name || '').trim();
+      if (!/^[A-Za-z0-9._-]{1,80}$/.test(name)) return reply(res, 400, { error: 'Use 1–80 letters, numbers, dots, dashes, or underscores.' });
+      const description = String(data.description || '').trim().slice(0, 500);
+      const id = randomUUID().replaceAll('-', '').slice(0, 12);
+      const ownerKey = randomBytes(32).toString('base64url');
+      const repo = { id, name, description, created_at: new Date().toISOString(), owner_hash: digest(ownerKey) };
+      const readme = String(data.readme || `# ${name}\n\n${description || 'A new public repository.'}\n`).slice(0, MAX_FILE);
+      await Promise.all([
+        redis('SET', key(id), JSON.stringify(repo)),
+        redis('SET', key(id, 'files'), JSON.stringify([{ path: 'README.md', content: readme, updated_at: repo.created_at }])),
+        redis('SADD', `${PREFIX}repos`, id),
+      ]);
+      return reply(res, 201, { repo: publicRepo(repo, [{ path: 'README.md' }]), owner_key: ownerKey });
+    }
+
+    const id = parts[2];
+    if (!id || parts.length < 3) return reply(res, 404, { error: 'Repository not found.' });
+    const stored = await getRepo(id);
+    if (!stored) return reply(res, 404, { error: 'Repository not found.' });
+    const { repo, files } = stored;
+
+    if (parts.length === 3 && method === 'GET') {
+      return reply(res, 200, {
+        repo: publicRepo(repo, files),
+        files: files.map((file) => ({ path: file.path, updated_at: file.updated_at, size: Buffer.byteLength(file.content, 'utf8') })),
+      });
+    }
+
+    if (parts[3] === 'file' && parts.length >= 5) {
+      const path = validPath(parts.slice(4).join('/'));
+      if (!path) return reply(res, 400, { error: 'Invalid file path.' });
+      const index = files.findIndex((file) => file.path === path);
+      if (method === 'GET') {
+        if (index < 0) return reply(res, 404, { error: 'File not found.' });
+        return reply(res, 200, { file: files[index] });
+      }
+      if (!ownerOk(req, repo)) return reply(res, 403, { error: 'Owner key required to manage files.' });
+      if (method === 'PUT') {
+        if (index < 0) return reply(res, 404, { error: 'File not found.' });
+        const data = body(req);
+        const content = String(data.content || '');
+        if (Buffer.byteLength(content, 'utf8') > MAX_FILE) return reply(res, 400, { error: 'Files are limited to 2 MB.' });
+        files[index] = { ...files[index], content, updated_at: new Date().toISOString() };
+        await saveFiles(id, files);
+        return reply(res, 200, { ok: true });
+      }
+      if (method === 'DELETE') {
+        if (path === 'README.md') return reply(res, 400, { error: 'README.md cannot be deleted.' });
+        if (index < 0) return reply(res, 404, { error: 'File not found.' });
+        files.splice(index, 1);
+        await saveFiles(id, files);
+        return reply(res, 200, { ok: true });
+      }
+    }
+
+    if (parts[3] === 'files' && parts.length === 4 && method === 'POST') {
+      if (!ownerOk(req, repo)) return reply(res, 403, { error: 'Owner key required to add files.' });
+      const data = body(req);
+      const path = validPath(data.path);
+      if (!path) return reply(res, 400, { error: 'Enter a valid file path.' });
+      if (files.some((file) => file.path === path)) return reply(res, 409, { error: 'A file with that path already exists.' });
+      const content = String(data.content || '');
+      if (Buffer.byteLength(content, 'utf8') > MAX_FILE) return reply(res, 400, { error: 'Files are limited to 2 MB.' });
+      files.push({ path, content, updated_at: new Date().toISOString() });
+      await saveFiles(id, files);
+      return reply(res, 201, { ok: true });
+    }
+
+    if (parts[3] === 'upload' && parts.length === 4 && method === 'POST') {
+      if (!ownerOk(req, repo)) return reply(res, 403, { error: 'Owner key required to upload files.' });
+      const data = body(req);
+      if (!Array.isArray(data.files) || !data.files.length || data.files.length > 1000) return reply(res, 400, { error: 'Upload must contain between 1 and 1000 text files.' });
+      let total = 0;
+      for (const item of data.files) {
+        const path = validPath(item?.path);
+        if (!path || path.startsWith('__MACOSX/')) return reply(res, 400, { error: 'ZIP contains an unsafe file path.' });
+        const content = String(item?.content || '');
+        const size = Buffer.byteLength(content, 'utf8');
+        if (size > MAX_FILE) return reply(res, 400, { error: `${path} is larger than 2 MB.` });
+        total += size;
+        if (total > MAX_TOTAL) return reply(res, 400, { error: 'Unzipped text files exceed the 3 MB Vercel upload limit.' });
+      }
+      for (const item of data.files) {
+        const path = validPath(item.path);
+        const index = files.findIndex((file) => file.path === path);
+        const next = { path, content: String(item.content || ''), updated_at: new Date().toISOString() };
+        if (index < 0) files.push(next); else files[index] = next;
+      }
+      await saveFiles(id, files);
+      return reply(res, 201, { ok: true, uploaded: data.files.length });
+    }
+
+    if (parts.length === 3 && method === 'DELETE') {
+      if (!ownerOk(req, repo)) return reply(res, 403, { error: 'Owner key required to delete this repository.' });
+      await Promise.all([redis('DEL', key(id)), redis('DEL', key(id, 'files')), redis('SREM', `${PREFIX}repos`, id)]);
+      return reply(res, 200, { ok: true });
+    }
+
+    return reply(res, 404, { error: 'Unknown API route.' });
+  } catch (error) {
+    console.error('Forge API error:', error);
+    return reply(res, error.status || 500, { error: error.message || 'Internal server error.' });
+  }
+}
